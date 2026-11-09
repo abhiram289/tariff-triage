@@ -1,0 +1,11 @@
+apiVersion: 1
+
+providers:
+  - name: "Tariff Triage Dashboards"
+    orgId: 1
+    folder: "Triage Operations"
+    type: file
+    disableDeletion: true
+    editable: true
+    options:
+      path: /var/lib/grafana/dashboards

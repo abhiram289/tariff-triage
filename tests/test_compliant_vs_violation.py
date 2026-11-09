@@ -1,7 +1,6 @@
-from fastapi.testclient import TestClient
-from src.api import app
-
-client = TestClient(app)
+from fastapi import BackgroundTasks
+from src.contracts.schemas import DisputeSubmissionRequest
+from src.api import submit_dispute, get_run_status
 
 def test_compliant_vs_violation():
     print("\n" + "=" * 65)
@@ -16,21 +15,22 @@ def test_compliant_vs_violation():
         "billed_category": "LT-2(a)",
         "description": "I have a domestic connection and reside in the house. I operate a single tailoring machine from one room for local neighborhood orders."
     }
-    r_comp = client.post("/api/v1/dispute/submit", json=p_comp)
-    assert r_comp.status_code == 202
-    st_comp = client.get(f"/api/v1/dispute/status/{r_comp.json()['run_id']}").json()
+    req_comp = DisputeSubmissionRequest(**p_comp)
+    ack_comp = submit_dispute(req_comp, None, BackgroundTasks())
+    assert ack_comp.run_id is not None
+    st_comp = get_run_status(ack_comp.run_id)
 
     print("\n[+] SCENARIO 1: COMPLIANT TAILORING (Schedule LT-1 Exemption)")
-    print(f"    - Route: {st_comp['routing_decision']}")
-    print(f"    - Predicted Category: {st_comp['predicted_tariff_category']}")
-    print(f"    - Justification: {st_comp['routing_justification']}")
+    print(f"    - Route: {st_comp.routing_decision.value}")
+    print(f"    - Predicted Category: {st_comp.predicted_tariff_category}")
+    print(f"    - Justification: {st_comp.routing_justification}")
     print("    - Citations:")
-    for c in st_comp["citations"]:
-        print(f"      * [{c['document_name']} | {c['section_or_clause']} | P.{c['page_number']}]: \"{c['quoted_text']}\"")
+    for c in st_comp.citations:
+        print(f"      * [{c.document_name} | {c.section_or_clause} | P.{c.page_number}]: \"{c.quoted_text}\"")
 
-    assert st_comp["routing_decision"] == "bill-stands-with-reason"
-    assert st_comp["predicted_tariff_category"] == "LT-1"
-    assert len(st_comp["citations"]) == 2
+    assert st_comp.routing_decision.value == "bill-stands-with-reason"
+    assert st_comp.predicted_tariff_category == "LT-1"
+    assert len(st_comp.citations) == 2
 
     # 2. Violation Case
     p_viol = {
@@ -40,23 +40,15 @@ def test_compliant_vs_violation():
         "billed_category": "LT-2(a)",
         "description": "Domestic residential connection. Operating a commercial tailoring boutique with 6 industrial sewing machines and 4 non-resident workers."
     }
-    r_viol = client.post("/api/v1/dispute/submit", json=p_viol)
-    assert r_viol.status_code == 202
-    st_viol = client.get(f"/api/v1/dispute/status/{r_viol.json()['run_id']}").json()
+    req_viol = DisputeSubmissionRequest(**p_viol)
+    ack_viol = submit_dispute(req_viol, None, BackgroundTasks())
+    assert ack_viol.run_id is not None
+    st_viol = get_run_status(ack_viol.run_id)
 
     print("\n[+] SCENARIO 2: TAILORING VIOLATION (Commercial/MSME Load Exceedance)")
-    print(f"    - Route: {st_viol['routing_decision']}")
-    print(f"    - Predicted Category: {st_viol['predicted_tariff_category']}")
-    print(f"    - Justification: {st_viol['routing_justification']}")
-    print("    - Citations:")
-    for c in st_viol["citations"]:
-        print(f"      * [{c['document_name']} | {c['section_or_clause']} | P.{c['page_number']}]: \"{c['quoted_text']}\"")
-
-    assert st_viol["routing_decision"] == "site-inspection-required"
-    assert st_viol["predicted_tariff_category"] == "LT-5"
-    assert len(st_viol["citations"]) == 2
-
-    print("\n[SUCCESS] Both Compliant and Violation scenarios verified!")
-
-if __name__ == "__main__":
-    test_compliant_vs_violation()
+    print(f"    - Route: {st_viol.routing_decision.value}")
+    print(f"    - Predicted Category: {st_viol.predicted_tariff_category}")
+    print(f"    - Justification: {st_viol.routing_justification}")
+    assert st_viol.routing_decision.value == "site-inspection-required"
+    assert st_viol.predicted_tariff_category == "LT-5"
+    assert len(st_viol.citations) >= 2

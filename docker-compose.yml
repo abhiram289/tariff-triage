@@ -1,0 +1,113 @@
+version: "3.8"
+
+services:
+  # Service 1: API Gateway, Ingestion Contract & Web UI (Requirements F1, F2, A8)
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: tariff-triage-api
+    restart: unless-stopped
+    ports:
+      - "8085:8085"
+    environment:
+      - APP_HOST=0.0.0.0
+      - APP_PORT=8085
+      - REDIS_URL=redis://redis:6379/0
+      - OTEL_EXPORTER_OTLP_ENDPOINT=http://jaeger:4317
+      - SERVICE_NAME=tariff-triage-api
+      - PROMPT_VERSION=v1.1.0
+    volumes:
+      - ./data/corpus:/app/data/corpus:ro
+      - quarantine_data:/app/data/quarantine
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8085/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+
+  # Service 2: Scalable Multi-Agent Reasoning Workers (Requirements A1, A2, A7)
+  agent-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      - APP_HOST=0.0.0.0
+      - APP_PORT=8085
+      - REDIS_URL=redis://redis:6379/0
+      - OTEL_EXPORTER_OTLP_ENDPOINT=http://jaeger:4317
+      - SERVICE_NAME=tariff-triage-worker
+      - PROMPT_VERSION=v1.1.0
+    volumes:
+      - ./data/corpus:/app/data/corpus:ro
+      - quarantine_data:/app/data/quarantine
+    depends_on:
+      redis:
+        condition: service_healthy
+
+  # Service 3: In-Memory Task Queue & Retrieval Cache (Requirements A4, D7)
+  redis:
+    image: redis:7-alpine
+    container_name: tariff-triage-redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  # Service 4: Prometheus Metrics Scraper (Requirements F8, D5)
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: tariff-triage-prometheus
+    restart: unless-stopped
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    depends_on:
+      - api
+
+  # Service 5: Grafana Observability Dashboard (Requirements A6, D5)
+  grafana:
+    image: grafana/grafana:latest
+    container_name: tariff-triage-grafana
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      - GF_SECURITY_ADMIN_USER=admin
+      - GF_SECURITY_ADMIN_PASSWORD=admin
+      - GF_USERS_ALLOW_SIGN_UP=false
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana_data:/var/lib/grafana
+    depends_on:
+      - prometheus
+
+  # Service 6: OpenTelemetry Distributed Tracing Exporter (Requirement D5)
+  jaeger:
+    image: jaegertracing/all-in-one:latest
+    container_name: tariff-triage-jaeger
+    restart: unless-stopped
+    ports:
+      - "16686:16686" # Jaeger Web UI
+      - "4317:4317"   # OpenTelemetry gRPC receiver
+      - "4318:4318"   # OpenTelemetry HTTP receiver
+    environment:
+      - COLLECTOR_OTLP_ENABLED=true
+
+volumes:
+  redis_data:
+  grafana_data:
+  quarantine_data:

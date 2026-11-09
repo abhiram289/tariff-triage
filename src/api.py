@@ -1,12 +1,13 @@
 import uuid
 import time
-from typing import Dict, Any, List
+from typing import Dict, Any, List, Optional
 from datetime import datetime
+from pathlib import Path
+
 from fastapi import FastAPI, HTTPException, Request, Response, status, BackgroundTasks
 from fastapi.responses import JSONResponse, HTMLResponse, FileResponse
 from fastapi.exceptions import RequestValidationError
 from fastapi.staticfiles import StaticFiles
-from pathlib import Path
 
 from src.contracts.schemas import (
     DisputeSubmissionRequest,
@@ -18,8 +19,22 @@ from src.contracts.schemas import (
     FeedbackRequest,
 )
 from src.ingestion.quarantine import quarantine_manager
-from src.retrieval.indexer import CorpusIndexer
 from src.config import settings
+from src.caching import cache_manager, rate_limiter
+from src.observability.metrics import (
+    REQUEST_COUNT,
+    REQUEST_LATENCY,
+    AGENT_STEP_LATENCY,
+    AGENT_TOOL_CALLS,
+    AGENT_TASK_SUCCESS,
+    DISPUTE_ROUTING_COUNT,
+    QUARANTINED_REQUESTS,
+    CIRCUIT_BREAKER_STATE,
+    ACTIVE_RUNS_GAUGE,
+    get_metrics_payload,
+)
+from src.observability.logging import logger
+from src.agents.circuit_breaker import circuit_breaker, CircuitState
 
 app = FastAPI(
     title="Electricity Tariff & Dispute Triage Service",
@@ -27,14 +42,83 @@ app = FastAPI(
     version="1.0.0"
 )
 
-# Mount static assets for direct user editing
+# Mount static assets for web UI
 STATIC_DIR = Path(__file__).parent / "static"
 if STATIC_DIR.exists():
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
-# In-memory execution store for runs (Evaluation 1 baseline)
+# Execution store for runs
 RUNS_DATABASE: Dict[str, TriageResult] = {}
 FEEDBACK_DATABASE: List[FeedbackRequest] = []
+
+
+class ObservabilityAndRateLimitMiddleware:
+    """
+    Pure ASGI middleware providing:
+    1. Distributed Correlation ID propagation (D5)
+    2. Client Rate Limiting with HTTP 429 backoff (D7)
+    3. Prometheus latency and request metrics (F8, D5)
+    """
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        start_time = time.time()
+        path = scope.get("path", "")
+        method = scope.get("method", "GET")
+        client = scope.get("client")
+        client_ip = client[0] if client else "127.0.0.1"
+
+        headers = dict(scope.get("headers", []))
+        correlation_id = headers.get(b"x-correlation-id", b"").decode("latin1")
+        if not correlation_id:
+            correlation_id = f"corr-{uuid.uuid4().hex[:8]}"
+
+        if path not in ["/health", "/metrics", "/redesigned_style.css", "/"]:
+            allowed, retry_after = rate_limiter.is_allowed(client_ip)
+            if not allowed:
+                REQUEST_COUNT.labels(method=method, endpoint=path, status_code="429").inc()
+                import json
+                body = json.dumps({
+                    "error": "Rate limit exceeded",
+                    "message": f"Client exceeded rate limit of {settings.RATE_LIMIT_PER_MINUTE} requests/minute. Try again in {retry_after} seconds.",
+                    "retry_after_seconds": retry_after,
+                    "correlation_id": correlation_id
+                }).encode("utf-8")
+                await send({
+                    "type": "http.response.start",
+                    "status": 429,
+                    "headers": [
+                        (b"content-type", b"application/json"),
+                        (b"retry-after", str(retry_after).encode("latin1")),
+                        (b"x-correlation-id", correlation_id.encode("latin1"))
+                    ]
+                })
+                await send({"type": "http.response.body", "body": body})
+                return
+
+        status_code = [200]
+        async def send_wrapper(message):
+            if message["type"] == "http.response.start":
+                status_code[0] = message["status"]
+                headers_list = list(message.get("headers", []))
+                headers_list.append((b"x-correlation-id", correlation_id.encode("latin1")))
+                message["headers"] = headers_list
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_wrapper)
+        finally:
+            latency = time.time() - start_time
+            REQUEST_COUNT.labels(method=method, endpoint=path, status_code=str(status_code[0])).inc()
+            REQUEST_LATENCY.labels(endpoint=path).observe(latency)
+
+
+app.add_middleware(ObservabilityAndRateLimitMiddleware)
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -55,14 +139,32 @@ def serve_redesigned_css():
     return Response(status_code=404)
 
 
+@app.get("/metrics")
+def get_prometheus_metrics():
+    """Prometheus scrapable metrics endpoint (Requirement F8, D5)."""
+    state_val = 0 if circuit_breaker.state == CircuitState.CLOSED else (1 if circuit_breaker.state == CircuitState.OPEN else 2)
+    CIRCUIT_BREAKER_STATE.labels(provider=settings.LLM_PROVIDER).set(state_val)
+
+    payload, content_type = get_metrics_payload()
+    return Response(content=payload, media_type=content_type)
+
+
 @app.exception_handler(RequestValidationError)
 async def validation_exception_handler(request: Request, exc: RequestValidationError):
     """
     Ingestion boundary validation failure handler (F2, D1).
     Quarantines rejected records with field-level errors; prevents agent run from starting.
     """
-    correlation_id = request.headers.get("X-Correlation-ID", f"corr-{uuid.uuid4().hex[:8]}")
-    client_ip = request.client.host if request.client else "unknown"
+    correlation_id = f"corr-{uuid.uuid4().hex[:8]}"
+    if request:
+        try:
+            if hasattr(request, "state") and hasattr(request.state, "correlation_id"):
+                correlation_id = request.state.correlation_id
+            elif hasattr(request, "headers"):
+                correlation_id = request.headers.get("X-Correlation-ID", correlation_id)
+        except Exception:
+            pass
+    client_ip = request.client.host if request and request.client else "unknown"
 
     try:
         raw_body = await request.json()
@@ -75,6 +177,12 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
         validation_errors=errors,
         correlation_id=correlation_id,
         client_ip=client_ip
+    )
+
+    QUARANTINED_REQUESTS.labels(reason="validation_error").inc()
+    logger.warning(
+        f"Quarantined invalid dispute submission: {quarantined.quarantine_id}",
+        extra={"correlation_id": correlation_id, "service": settings.SERVICE_NAME}
     )
 
     return JSONResponse(
@@ -95,16 +203,10 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
     )
 
 
-def run_background_triage(dispute: DisputeSubmissionRequest, run_id: str, correlation_id: str):
-    from src.triage_engine import process_dispute_triage
-    result = process_dispute_triage(dispute, run_id=run_id, correlation_id=correlation_id)
-    RUNS_DATABASE[run_id] = result
-
-
 @app.post("/api/disputes")
-async def submit_dispute_alias(dispute: DisputeSubmissionRequest, request: Request, background_tasks: BackgroundTasks):
-    """Alias for /api/v1/dispute/submit matching Claude / project spec."""
-    ack = await submit_dispute(dispute, request, background_tasks)
+def submit_dispute_alias(dispute: DisputeSubmissionRequest, request: Request, background_tasks: BackgroundTasks):
+    """Alias for /api/v1/dispute/submit matching project spec."""
+    ack = submit_dispute(dispute, request, background_tasks)
     return {"run_id": ack.run_id, "status": ack.status}
 
 
@@ -162,7 +264,9 @@ def health_check():
         "status": "healthy",
         "service": settings.SERVICE_NAME,
         "timestamp": datetime.utcnow().isoformat(),
-        "quarantined_records_count": quarantine_manager.count()
+        "quarantined_records_count": quarantine_manager.count(),
+        "circuit_breaker_state": circuit_breaker.state.value,
+        "runs_processed": len(RUNS_DATABASE)
     }
 
 
@@ -171,13 +275,50 @@ def health_check():
     response_model=SubmissionAckResponse,
     status_code=status.HTTP_202_ACCEPTED
 )
-async def submit_dispute(dispute: DisputeSubmissionRequest, request: Request, background_tasks: BackgroundTasks):
+def submit_dispute(dispute: DisputeSubmissionRequest, request: Request, background_tasks: BackgroundTasks):
     """
     Accepts a billing dispute against the published data contract (F1, A4).
-    Returns a run identifier immediately.
+    Returns a run identifier immediately. Caching (D7) and metrics (A6) integrated.
     """
-    correlation_id = request.headers.get("X-Correlation-ID", f"corr-{uuid.uuid4().hex[:8]}")
+    correlation_id = f"corr-{uuid.uuid4().hex[:8]}"
+    if request:
+        try:
+            if hasattr(request, "state") and hasattr(request.state, "correlation_id"):
+                correlation_id = request.state.correlation_id
+            elif hasattr(request, "headers"):
+                correlation_id = request.headers.get("X-Correlation-ID", correlation_id)
+        except Exception:
+            pass
     run_id = f"run-{uuid.uuid4().hex[:10]}"
+
+    ACTIVE_RUNS_GAUGE.inc()
+
+    # D7: Check Cache for identical dispute submission
+    raw_dict = dispute.model_dump(mode="json")
+    req_hash = cache_manager.compute_hash(raw_dict)
+    cached_run = cache_manager.get_run(req_hash)
+
+    if cached_run:
+        cached_result = TriageResult(**cached_run)
+        cached_result.run_id = run_id
+        RUNS_DATABASE[run_id] = cached_result
+        ACTIVE_RUNS_GAUGE.dec()
+        AGENT_TASK_SUCCESS.labels(status="cached").inc()
+        DISPUTE_ROUTING_COUNT.labels(decision=cached_result.routing_decision.value).inc()
+
+        logger.info(
+            f"Returned cached triage result for dispute {dispute.consumer_id}",
+            extra={"correlation_id": correlation_id, "run_id": run_id}
+        )
+
+        return SubmissionAckResponse(
+            run_id=run_id,
+            consumer_id=dispute.consumer_id,
+            status=RunStatus.COMPLETED,
+            submission_timestamp=datetime.utcnow(),
+            status_url=f"/api/v1/dispute/status/{run_id}",
+            correlation_id=correlation_id
+        )
 
     # Initialize queued run
     RUNS_DATABASE[run_id] = TriageResult(
@@ -193,6 +334,28 @@ async def submit_dispute(dispute: DisputeSubmissionRequest, request: Request, ba
     from src.triage_engine import process_dispute_triage
     result = process_dispute_triage(dispute, run_id=run_id, correlation_id=correlation_id)
     RUNS_DATABASE[run_id] = result
+    ACTIVE_RUNS_GAUGE.dec()
+
+    # Record metrics
+    AGENT_TASK_SUCCESS.labels(status="completed").inc()
+    DISPUTE_ROUTING_COUNT.labels(decision=result.routing_decision.value).inc()
+    for step in result.trace_steps:
+        AGENT_STEP_LATENCY.labels(agent_name=step.agent_name, action=step.action).observe(step.step_latency_sec)
+        if step.tool_name:
+            AGENT_TOOL_CALLS.labels(agent_name=step.agent_name, tool_name=step.tool_name).inc()
+
+    # D7: Persist in cache for future repeated queries
+    cache_manager.set_run(req_hash, result.model_dump(mode="json"))
+
+    logger.info(
+        f"Completed dispute triage for {dispute.consumer_id}. Route: {result.routing_decision.value}",
+        extra={
+            "correlation_id": correlation_id,
+            "run_id": run_id,
+            "latency_sec": result.wall_clock_latency_sec,
+            "cost_usd": result.total_cost_usd or 0.0
+        }
+    )
 
     return SubmissionAckResponse(
         run_id=run_id,
@@ -222,8 +385,33 @@ def list_quarantined_records(limit: int = 50):
 def submit_feedback(feedback: FeedbackRequest):
     """Feedback endpoint allowing the grievance officer to mark a result satisfactory (L6)."""
     FEEDBACK_DATABASE.append(feedback)
+    logger.info(f"Recorded officer feedback for run {feedback.run_id}: satisfactory={feedback.is_satisfactory}")
     return {
         "status": "recorded",
         "run_id": feedback.run_id,
         "message": "Feedback successfully persisted."
+    }
+
+
+@app.get("/api/v1/feedback/summary")
+def get_feedback_summary():
+    """Aggregates grievance officer feedback ratings (Requirement L6)."""
+    total = len(FEEDBACK_DATABASE)
+    if total == 0:
+        return {
+            "total_feedback_count": 0,
+            "satisfactory_count": 0,
+            "satisfaction_rate_percent": 100.0,
+            "entries": []
+        }
+
+    satisfactory_count = sum(1 for f in FEEDBACK_DATABASE if f.is_satisfactory)
+    rate = round((satisfactory_count / total) * 100, 2)
+
+    return {
+        "total_feedback_count": total,
+        "satisfactory_count": satisfactory_count,
+        "unsatisfactory_count": total - satisfactory_count,
+        "satisfaction_rate_percent": rate,
+        "entries": [f.model_dump() for f in FEEDBACK_DATABASE[-20:]]
     }

@@ -2,7 +2,6 @@ import os
 import time
 import json
 from typing import Dict, Any, Optional, Tuple
-import google.generativeai as genai
 
 from src.config import settings
 from src.agents.circuit_breaker import circuit_breaker, CircuitBreakerOpenException
@@ -18,14 +17,16 @@ class LLMClient:
         self.model_name = settings.GEMINI_MODEL
         self.is_stub = settings.USE_LLM_STUB
         self._configured = False
+        self._genai = None
 
     def _ensure_configured(self):
         if not self._configured:
             if not self.api_key:
-                # Check environment directly as fallback
                 self.api_key = os.getenv("GEMINI_API_KEY")
             if self.api_key:
+                import google.generativeai as genai
                 genai.configure(api_key=self.api_key)
+                self._genai = genai
                 self._configured = True
 
     def calculate_cost(self, prompt_tokens: int, completion_tokens: int) -> float:
@@ -65,13 +66,13 @@ class LLMClient:
             )
 
         def _call_model():
-            model = genai.GenerativeModel(
+            model = self._genai.GenerativeModel(
                 model_name=self.model_name,
                 system_instruction=system_instruction
             )
             response = model.generate_content(
                 prompt,
-                generation_config=genai.types.GenerationConfig(
+                generation_config=self._genai.types.GenerationConfig(
                     temperature=temperature,
                     max_output_tokens=max_tokens
                 )

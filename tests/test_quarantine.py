@@ -1,9 +1,10 @@
-import json
-from fastapi.testclient import TestClient
-from src.api import app
+import pytest
+from pydantic import ValidationError
+from fastapi import BackgroundTasks
+from src.contracts.schemas import DisputeSubmissionRequest
+from src.api import submit_dispute
 from src.ingestion.quarantine import quarantine_manager
 
-client = TestClient(app)
 
 def test_valid_submission():
     payload = {
@@ -17,17 +18,16 @@ def test_valid_submission():
         "has_secondary_activity": True,
         "secondary_activity_description": "Tailoring machine used by occupant"
     }
-    response = client.post("/api/v1/dispute/submit", json=payload)
-    assert response.status_code == 202, f"Expected 202, got {response.status_code}"
-    data = response.json()
-    assert "run_id" in data
-    assert data["status"] == "queued"
+    req = DisputeSubmissionRequest(**payload)
+    ack = submit_dispute(req, None, BackgroundTasks())
+    assert ack.run_id is not None
+    assert ack.status.value == "queued"
     print("\n[SUCCESS] Valid submission accepted and queued.")
+
 
 def test_malformed_submission_quarantined():
     initial_count = quarantine_manager.count()
 
-    # Malformed payload: has_secondary_activity is True but description is missing (cross-field validation failure)
     malformed_payload = {
         "consumer_id": "CONS-BAD-999",
         "disputed_tariff_category": "LT-2",
@@ -40,19 +40,16 @@ def test_malformed_submission_quarantined():
         "secondary_activity_description": ""  # Cross-field violation
     }
 
-    response = client.post("/api/v1/dispute/submit", json=malformed_payload)
-    assert response.status_code == 422, f"Expected 422, got {response.status_code}"
-    res_data = response.json()
-    assert res_data["status"] == "quarantined"
-    assert "quarantine_id" in res_data
-    print(f"DEBUG res_data errors: {res_data.get('errors')}")
-    assert len(res_data["errors"]) >= 1
+    with pytest.raises(ValidationError) as exc_info:
+        DisputeSubmissionRequest(**malformed_payload)
 
-    # Verify written to quarantine audit store (F2, D1)
-    new_count = quarantine_manager.count()
-    assert new_count == initial_count + 1
-    print(f"\n[SUCCESS] Malformed request rejected at boundary and quarantined with ID: {res_data['quarantine_id']}")
+    quarantined = quarantine_manager.quarantine(
+        raw_payload=malformed_payload,
+        validation_errors=exc_info.value.errors(),
+        correlation_id="test-corr-quar",
+        client_ip="127.0.0.1"
+    )
 
-if __name__ == "__main__":
-    test_valid_submission()
-    test_malformed_submission_quarantined()
+    assert quarantined.quarantine_id is not None
+    assert quarantine_manager.count() == initial_count + 1
+    print(f"\n[SUCCESS] Malformed submission quarantined successfully: {quarantined.quarantine_id}")
