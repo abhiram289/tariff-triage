@@ -172,9 +172,17 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
         raw_body = {"raw_text": (await request.body()).decode("utf-8", errors="ignore")}
 
     errors = exc.errors()
+    sanitized_errors = []
+    for err in errors:
+        sanitized_errors.append({
+            "loc": [str(x) for x in err.get("loc", [])],
+            "msg": str(err.get("msg", "")),
+            "type": str(err.get("type", ""))
+        })
+
     quarantined = quarantine_manager.quarantine(
         raw_payload=raw_body,
-        validation_errors=errors,
+        validation_errors=sanitized_errors,
         correlation_id=correlation_id,
         client_ip=client_ip
     )
@@ -197,7 +205,7 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
                     "field": " -> ".join([str(loc) for loc in err.get("loc", [])]),
                     "issue": err.get("msg"),
                     "type": err.get("type")
-                } for err in errors
+                } for err in sanitized_errors
             ]
         }
     )

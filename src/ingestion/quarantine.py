@@ -22,10 +22,21 @@ class QuarantineManager:
         correlation_id: str,
         client_ip: str = "unknown"
     ) -> QuarantineRecord:
+        clean_errors = []
+        for err in validation_errors:
+            if isinstance(err, dict):
+                clean_errors.append({
+                    "loc": [str(x) for x in err.get("loc", [])],
+                    "msg": str(err.get("msg", "")),
+                    "type": str(err.get("type", ""))
+                })
+            else:
+                clean_errors.append({"msg": str(err)})
+
         record = QuarantineRecord(
             quarantine_id=f"quar-{uuid.uuid4().hex[:12]}",
             raw_payload=raw_payload,
-            validation_errors=validation_errors,
+            validation_errors=clean_errors,
             client_ip=client_ip,
             correlation_id=correlation_id,
             quarantined_at=datetime.utcnow()

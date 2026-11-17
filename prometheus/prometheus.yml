@@ -6,7 +6,7 @@ scrape_configs:
   - job_name: "tariff-triage-api"
     metrics_path: "/metrics"
     static_configs:
-      - targets: ["api:8085", "agent-worker:8085"]
+      - targets: ["host.docker.internal:8085", "api:8085", "agent-worker:8085"]
         labels:
           service: "tariff-triage"
           environment: "production"

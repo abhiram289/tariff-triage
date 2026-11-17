@@ -301,7 +301,7 @@ def process_dispute_triage(
             decision = RoutingDecision.REVISION_RECOMMENDED if is_wrongly_billed else RoutingDecision.BILL_STANDS
             justification = (
                 f"{'Revision recommended: Consumer was wrongly billed under commercial ' + billed_cat + '. ' if is_wrongly_billed else 'Bill stands with reason: '}"
-                "Under KERC Tariff Order 2025 Annexure-9 Schedule LT-1, tailoring conducted in a portion "
+                f"Domestic classification {billed_cat} is confirmed valid. Under KERC Tariff Order 2025 Annexure-9 Schedule LT-1 (governing domestic residential installations), tailoring conducted in a portion "
                 "of a residential house by the resident occupant is specifically exempted from commercial re-categorisation."
             )
             citations = [
