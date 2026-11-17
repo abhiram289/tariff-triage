@@ -278,6 +278,37 @@ def health_check():
     }
 
 
+@app.post("/api/v1/circuit-breaker/trip")
+def trip_circuit_breaker():
+    """Simulates provider outage by tripping the circuit breaker (A5)."""
+    for _ in range(circuit_breaker.fail_max):
+        circuit_breaker.record_failure()
+    state_val = 1
+    CIRCUIT_BREAKER_STATE.labels(provider=settings.LLM_PROVIDER).set(state_val)
+    logger.warning("Circuit breaker manually tripped for testing/demonstration")
+    return {
+        "status": "tripped",
+        "circuit_breaker_state": circuit_breaker.state.value,
+        "failure_count": circuit_breaker.failure_count,
+        "message": "Circuit breaker is now OPEN. Model calls are blocked to prevent cascade failures."
+    }
+
+
+@app.post("/api/v1/circuit-breaker/reset")
+def reset_circuit_breaker():
+    """Resets the circuit breaker to CLOSED (A5)."""
+    circuit_breaker.record_success()
+    state_val = 0
+    CIRCUIT_BREAKER_STATE.labels(provider=settings.LLM_PROVIDER).set(state_val)
+    logger.info("Circuit breaker manually reset to CLOSED")
+    return {
+        "status": "reset",
+        "circuit_breaker_state": circuit_breaker.state.value,
+        "failure_count": circuit_breaker.failure_count,
+        "message": "Circuit breaker is now CLOSED. Normal operations resumed."
+    }
+
+
 @app.post(
     "/api/v1/dispute/submit",
     response_model=SubmissionAckResponse,
