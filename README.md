@@ -1,7 +1,6 @@
 # Electricity Tariff and Billing Dispute Triage Service
 **Course:** UE24AM342AA5: ML System Design & AgentOps  
-**Project Component:** Jackfruit (Level 3) | Mini Project 11  
-**Department:** Dept of CSE (AI & ML), PES University  
+
 
 A multi-agent production service that ingests electricity billing disputes, enforces strict schema and cross-field boundary validation, classifies premises activities, grounds recommendations in official KERC state regulatory orders with clause-level citations, and routes cases for utility grievance officers.
 
@@ -9,7 +8,7 @@ A multi-agent production service that ingests electricity billing disputes, enfo
 
 ## 1. Quick Start
 
-### Option A: Launch with Docker Compose (Recommended for Evaluation)
+### Option A: Launch with Docker Compose 
 Start the entire 6-service containerized stack with a single command from a clean clone:
 
 ```powershell
